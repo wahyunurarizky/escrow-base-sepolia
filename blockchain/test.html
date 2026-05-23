@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="id">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Escrow DApp Simulator</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.13.0/ethers.umd.min.js"></script>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 800px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+      background: #f9fafb;
+    }
+
+    .card {
+      background: white;
+      padding: 1.5rem;
+      border-radius: 8px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+      margin-bottom: 1.5rem;
+    }
+
+    h1,
+    h2,
+    h3 {
+      margin-top: 0;
+      color: #111827;
+    }
+
+    input,
+    button {
+      padding: 0.5rem;
+      margin-bottom: 1rem;
+      width: 100%;
+      box-sizing: border-box;
+      border: 1px solid #d1d5db;
+      border-radius: 4px;
+    }
+
+    button {
+      background: #3b82f6;
+      color: white;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+
+    button:hover {
+      background: #2563eb;
+    }
+
+    button:disabled {
+      background: #9ca3af;
+      cursor: not-allowed;
+    }
+
+    .row {
+      display: flex;
+      gap: 1rem;
+    }
+
+    .result {
+      padding: 1rem;
+      background: #f3f4f6;
+      border-radius: 4px;
+      font-family: monospace;
+      word-break: break-all;
+      white-space: pre-wrap;
+      /* Agar enter (\n) terbaca */
+    }
+
+    .status {
+      font-size: 0.875rem;
+      color: #4b5563;
+      margin-bottom: 1rem;
+    }
+  </style>
+</head>
+
+<body>
+
+  <h1>🔒 Escrow DApp</h1>
+
+  <div class="card">
+    <h3>1. Setup & Koneksi</h3>
+    <button id="connectBtn">Connect Wallet</button>
+    <div class="status" id="walletStatus">Wallet: Belum Terkoneksi</div>
+
+    <label>Contract Address (Base Sepolia):</label>
+    <input type="text" id="contractAddress" placeholder="0x..." value="0x8BE682c419Fd92ef64796c43Ec6Be8f20D3E5622">
+  </div>
+
+  <div class="card">
+    <h3>2. Buat Escrow (Buyer)</h3>
+    <label>Alamat Seller:</label>
+    <input type="text" id="sellerAddress" placeholder="0x...">
+    <label>Jumlah Deposit (ETH):</label>
+    <input type="number" id="depositAmount" placeholder="0.01" step="0.001">
+    <button id="createBtn">Create & Deposit</button>
+  </div>
+
+  <div class="card">
+    <h3>3. Aksi Escrow (Buyer Only)</h3>
+    <label>Escrow ID:</label>
+    <input type="number" id="actionId" placeholder="0">
+    <div class="row">
+      <button id="releaseBtn" style="background: #10b981;">Release Funds</button>
+      <button id="refundBtn" style="background: #ef4444;">Refund Funds</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>4. Cek Status Escrow (Berdasarkan ID)</h3>
+    <div class="row">
+      <input type="number" id="checkId" placeholder="Escrow ID (contoh: 0)">
+      <button id="checkBtn" style="width: auto; padding: 0 2rem;">Cek</button>
+    </div>
+    <div id="escrowDetails" class="result">Hasil akan muncul di sini...</div>
+  </div>
+
+  <div class="card">
+    <h3>5. Riwayat Escrow Saya (Filter Event)</h3>
+    <p class="status">Menarik semua transaksi di mana wallet kamu menjadi Buyer atau Seller menggunakan <b>indexed
+        topics</b>.</p>
+    <button id="getEventsBtn" style="background: #8b5cf6;">Tarik Riwayat Escrow</button>
+    <div id="eventResults" class="result">Data riwayat akan muncul di sini...</div>
+  </div>
+
+  <script>
+    // ABI: Perhatikan saya menambahkan event EscrowCreated di sini agar ethers tahu cara membacanya
+    const contractABI = [
+      "function createAndDeposit(address payable seller) external payable returns (uint256 id)",
+      "function release(uint256 id) external",
+      "function refund(uint256 id) external",
+      "function getEscrow(uint256 id) external view returns (address buyer, address seller, uint256 amount, uint8 state, uint256 createdAt)",
+      "event EscrowCreated(uint256 indexed id, address indexed buyer, address indexed seller, uint256 amount)"
+    ]
+
+    let provider, signer, contract
+
+    // Utility: Ambil instance kontrak
+    function getContract() {
+      const address = document.getElementById('contractAddress').value
+      if (!address) throw new Error("Masukkan Contract Address dulu!")
+      return new ethers.Contract(address, contractABI, signer)
+    }
+
+    // Utility: Penangan Error Manusiawi
+    function handleError(error) {
+      console.error("Log Asli:", error)
+      let msg = "Terjadi kesalahan sistem."
+
+      if (error.code === "ACTION_REJECTED") {
+        msg = "Kamu membatalkan transaksi di dompet."
+      } else if (error.message.includes("insufficient funds") || error.code === "INSUFFICIENT_FUNDS") {
+        msg = "Saldo ETH kamu tidak cukup (kurang untuk deposit atau bayar gas)."
+      } else if (error.message.includes("execution reverted") || error.code === "CALL_EXCEPTION") {
+        msg = "Ditolak Kontrak: Pastikan ID benar dan kamu punya akses (Misal: Bukan Buyer)."
+      } else if (error.shortMessage) {
+        msg = error.shortMessage
+      }
+
+      alert("❌ Gagal: " + msg)
+    }
+
+    // 1. Connect Wallet
+    document.getElementById('connectBtn').addEventListener('click', async () => {
+      if (window.ethereum == null) {
+        alert("MetaMask tidak terdeteksi! Silakan install ekstensi MetaMask.")
+        return
+      }
+      try {
+        provider = new ethers.BrowserProvider(window.ethereum)
+        signer = await provider.getSigner()
+        const address = await signer.getAddress()
+        document.getElementById('walletStatus').innerText = `Wallet: ${address}`
+        document.getElementById('connectBtn').innerText = "Terkoneksi ✓"
+        document.getElementById('connectBtn').style.background = "#10b981"
+      } catch (error) {
+        handleError(error)
+      }
+    })
+
+    // 2. Create Escrow
+    document.getElementById('createBtn').addEventListener('click', async () => {
+      try {
+        const seller = document.getElementById('sellerAddress').value
+        const amount = document.getElementById('depositAmount').value
+        const c = getContract()
+
+        const valueInWei = ethers.parseEther(amount.toString())
+        const tx = await c.createAndDeposit(seller, { value: valueInWei })
+        alert(`Transaksi dikirim! Tx Hash: ${tx.hash}\n\nTunggu konfirmasi...`)
+
+        await tx.wait()
+        alert("Escrow berhasil dibuat!")
+      } catch (error) {
+        handleError(error)
+      }
+    })
+
+    // 3. Release Funds
+    document.getElementById('releaseBtn').addEventListener('click', async () => {
+      try {
+        const id = document.getElementById('actionId').value
+        const c = getContract()
+        const tx = await c.release(id)
+        alert(`Memproses Release... Tx Hash: ${tx.hash}`)
+        await tx.wait()
+        alert("Dana berhasil dirilis ke Seller!")
+      } catch (error) {
+        handleError(error)
+      }
+    })
+
+    // 4. Refund Funds
+    document.getElementById('refundBtn').addEventListener('click', async () => {
+      try {
+        const id = document.getElementById('actionId').value
+        const c = getContract()
+        const tx = await c.refund(id)
+        alert(`Memproses Refund... Tx Hash: ${tx.hash}`)
+        await tx.wait()
+        alert("Dana berhasil di-refund ke Buyer!")
+      } catch (error) {
+        handleError(error)
+      }
+    })
+
+    // 5. Cek Status ID
+    document.getElementById('checkBtn').addEventListener('click', async () => {
+      try {
+        if (!provider) provider = new ethers.BrowserProvider(window.ethereum)
+        const id = document.getElementById('checkId').value
+        const address = document.getElementById('contractAddress').value
+        const c = new ethers.Contract(address, contractABI, provider)
+
+        const data = await c.getEscrow(id)
+        const states = ["AWAITING_DELIVERY", "COMPLETE", "REFUNDED"]
+
+        const resultText = `
+Buyer: ${data.buyer}
+Seller: ${data.seller}
+Amount: ${ethers.formatEther(data.amount)} ETH
+State: ${states[data.state]}
+Created At: ${new Date(Number(data.createdAt) * 1000).toLocaleString()}
+        `
+        document.getElementById('escrowDetails').innerText = resultText.trim()
+      } catch (error) {
+        console.error(error)
+        document.getElementById('escrowDetails').innerText = "Gagal mengambil data. Pastikan ID Escrow benar."
+      }
+    })
+
+    // 6. Tarik Riwayat (Filter Events via Indexed Topics)
+    document.getElementById('getEventsBtn').addEventListener('click', async () => {
+      try {
+        if (!signer) throw new Error("Koneksikan wallet terlebih dahulu!")
+
+        const myAddress = await signer.getAddress()
+        const c = getContract()
+        const resultDiv = document.getElementById('eventResults')
+
+        resultDiv.innerText = "Mencari data di blockchain... (Tunggu sebentar)"
+
+        // Membuat filter pencarian menggunakan fungsi bawaan Ethers.js
+        // Format parameters: filters.EscrowCreated(id, buyer, seller)
+        // Jika kita isi 'null', artinya kita mengabaikan parameter tersebut ("wildcard")
+
+        // Cari di mana dompet ini menjadi Buyer
+        const filterAsBuyer = c.filters.EscrowCreated(null, myAddress, null)
+        // Cari di mana dompet ini menjadi Seller
+        const filterAsSeller = c.filters.EscrowCreated(null, null, myAddress)
+
+        // Ambil data dari block paling awal (0) hingga terbaru (latest)
+        // Catatan: Di mainnet, menarik dari block 0 mungkin dibatasi oleh RPC, 
+        // tapi untuk testnet atau data sedikit, cara ini aman.
+        // Ganti angka 0 dengan block tempat kontrakmu lahir (sekitar 41.540.000)
+        const startBlock = 41540000
+
+        const buyerEvents = await c.queryFilter(filterAsBuyer, startBlock, "latest")
+        const sellerEvents = await c.queryFilter(filterAsSeller, startBlock, "latest")
+
+        // Gabungkan hasil pencarian dan urutkan berdasarkan urutan waktu (block number)
+        let allEvents = [...buyerEvents, ...sellerEvents].sort((a, b) => a.blockNumber - b.blockNumber)
+
+        if (allEvents.length === 0) {
+          resultDiv.innerText = "Belum ada riwayat escrow untuk dompet ini."
+          return
+        }
+
+        let htmlString = `Ditemukan ${allEvents.length} transaksi!\n\n`
+
+        // Looping untuk menyusun teks laporan
+        allEvents.forEach((e) => {
+          // Ethers v6 menyimpan argumen hasil decode di property .args
+          const id = e.args[0]
+          const buyer = e.args[1]
+          const seller = e.args[2]
+          const amount = ethers.formatEther(e.args[3])
+
+          // Cek status role dari dompet yang terkoneksi
+          const myRole = (buyer.toLowerCase() === myAddress.toLowerCase()) ? "BUYER" : "SELLER"
+
+          htmlString += `📝 Escrow ID: ${id} (Sebagai ${myRole})\n`
+          htmlString += `💰 Jumlah   : ${amount} ETH\n`
+          htmlString += `🔗 Tx Hash  : ${e.transactionHash}\n`
+          htmlString += `-------------------------------------------\n`
+        })
+
+        resultDiv.innerText = htmlString
+
+      } catch (error) {
+        console.error(error)
+        document.getElementById('eventResults').innerText = "Gagal mengambil event: " + (error.shortMessage || error.message)
+      }
+    });
+
+  </script>
+</body>
+
+</html>
